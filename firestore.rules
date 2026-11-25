@@ -1,0 +1,249 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isSuperAdmin() {
+      return signedIn() && request.auth.token.superAdmin == true;
+    }
+    function belongsToCompany(companyId) {
+      return signedIn() &&
+        request.auth.token.companyId == companyId &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/users/$(request.auth.uid));
+    }
+    function companyIsActive(companyId) {
+      let company = get(/databases/$(database)/documents/companies/$(companyId)).data;
+      return company.status == 'active' &&
+        ('accessUntil' in company) &&
+        company.accessUntil > request.time;
+    }
+    function isCompanyAdmin(companyId) {
+      return belongsToCompany(companyId) &&
+        request.auth.token.role == 'admin' &&
+        companyIsActive(companyId);
+    }
+    function currentProfile(companyId) {
+      return get(/databases/$(database)/documents/companies/$(companyId)/users/$(request.auth.uid)).data;
+    }
+    function internalHasPermission(companyId, permission) {
+      let profile = currentProfile(companyId);
+      return belongsToCompany(companyId) &&
+        request.auth.token.role == 'interno' &&
+        profile.role == 'interno' &&
+        ('permisosInternos' in profile) && profile.permisosInternos is list &&
+        permission in profile.permisosInternos;
+    }
+    function driverOwnsBranch(companyId, branchId) {
+      let profile = currentProfile(companyId);
+      return belongsToCompany(companyId) &&
+        companyIsActive(companyId) &&
+        request.auth.token.role == 'repartidor' &&
+        profile.role == 'repartidor' &&
+        ('sucursalId' in profile) && profile.sucursalId == branchId;
+    }
+    function internalOwnsBranch(companyId, branchId) {
+      let profile = currentProfile(companyId);
+      return internalHasPermission(companyId, 'sucursales') &&
+        companyIsActive(companyId) &&
+        ('sucursalId' in profile) && profile.sucursalId == branchId;
+    }
+    function operationalMigrationComplete(companyId, datasetId) {
+      let controlPath = /databases/$(database)/documents/companies/$(companyId)/migrationControl/operationalRecordsV3;
+      let control = get(controlPath).data;
+      return exists(controlPath) &&
+        ((('status' in control) && control.status == 'complete') ||
+         (!('status' in control) && ('completedAt' in control))) &&
+        ('datasets' in control) && control.datasets is list && datasetId in control.datasets;
+    }
+    function operationalMigrationInProgress(companyId) {
+      let controlPath = /databases/$(database)/documents/companies/$(companyId)/migrationControl/operationalRecordsV3;
+      let control = get(controlPath).data;
+      return exists(controlPath) && ('status' in control) && control.status == 'in_progress';
+    }
+    function stockMigrationInProgress(companyId) {
+      let controlPath = /databases/$(database)/documents/companies/$(companyId)/migrationControl/stockControlV1;
+      let control = get(controlPath).data;
+      return exists(controlPath) && ('status' in control) && control.status == 'in_progress';
+    }
+    function legacyWritesAllowed(companyId, datasetId) {
+      let operationalDataset = datasetId in [
+        'clients','routes','sales','dispatchEvents','visitasSinCompra','shifts','expenses',
+        'gpsHistory','gpsLocations','internalTaskPlans','internalTaskShifts','productionLogs','repairTickets'
+      ];
+      let stockDataset = datasetId in ['inventory','inventoryMovements','branchStocks','branchTransfers'];
+      return !(operationalDataset && operationalMigrationInProgress(companyId)) &&
+        !(stockDataset && stockMigrationInProgress(companyId));
+    }
+
+    match /companies/{companyId} {
+      // La empresa puede consultar su estado incluso si está suspendida.
+      allow read: if isSuperAdmin() || belongsToCompany(companyId);
+      // La creación y los cambios de estado/facturación pasan por Cloud Functions.
+      allow create, update, delete: if isSuperAdmin();
+
+      match /users/{userId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          (belongsToCompany(companyId) && companyIsActive(companyId) && request.auth.uid == userId);
+        allow create, delete: if isSuperAdmin();
+        allow update: if isSuperAdmin() || (
+          isCompanyAdmin(companyId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'nombre', 'apellido', 'dni', 'email', 'celular', 'localidad',
+            'sucursalId', 'permisosInternos', 'updatedAt'
+          ])
+        );
+      }
+
+      // Legacy: durante la transición solo el administrador puede escribir los conjuntos completos.
+      // Los demás perfiles solo leen referencias compartidas no sensibles.
+      match /appData/{datasetId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          (datasetId in ['prices','companyInfo','branches'] &&
+           belongsToCompany(companyId) && companyIsActive(companyId));
+        allow write: if (isSuperAdmin() || isCompanyAdmin(companyId)) && legacyWritesAllowed(companyId, datasetId);
+        match /chunks/{chunkId} {
+          allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+            (datasetId in ['prices','companyInfo','branches'] &&
+             belongsToCompany(companyId) && companyIsActive(companyId));
+          allow write: if (isSuperAdmin() || isCompanyAdmin(companyId)) && legacyWritesAllowed(companyId, datasetId);
+        }
+      }
+
+      // El frontend puede conocer el estado de migración, pero no modificarlo.
+      match /migrationControl/{controlId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          (controlId in ['stockControlV1','operationalRecordsV3'] && belongsToCompany(companyId) && companyIsActive(companyId));
+        allow write: if false;
+      }
+
+      // Inventario central: lectura exclusiva del administrador. Toda escritura se realiza en Cloud Functions.
+      match /stockControl/{stateId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      // Stock de sucursal: solo el repartidor asignado o el interno autorizado de esa sucursal.
+      match /branchStocks/{branchId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          driverOwnsBranch(companyId, branchId) || internalOwnsBranch(companyId, branchId);
+        allow write: if false;
+      }
+
+      // Kardex central: solo el administrador puede consultar los movimientos completos.
+      match /stockMovements/{movementId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId);
+        allow write: if false;
+      }
+
+      // Transferencias: el interno solo consulta las asignadas a su sucursal.
+      match /branchTransfers/{transferId} {
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          (internalOwnsBranch(companyId, resource.data.branchId));
+        allow write: if false;
+      }
+
+      // Registros operativos individualizados y filtrados por propietario.
+      match /operationalRecords/{datasetId}/items/{recordId} {
+        function isDriverDataset() {
+          return datasetId in [
+            'clients', 'routes', 'sales', 'dispatchEvents', 'visitasSinCompra',
+            'shifts', 'expenses', 'gpsHistory', 'gpsLocations'
+          ];
+        }
+        function isInternalDataset() {
+          return datasetId in ['internalTaskPlans', 'internalTaskShifts', 'productionLogs', 'repairTickets'];
+        }
+        function isDriverOwner() {
+          return belongsToCompany(companyId) &&
+            companyIsActive(companyId) &&
+            request.auth.token.role == 'repartidor' &&
+            resource.data.ownerUid == request.auth.uid &&
+            resource.data.ownerRole == 'repartidor';
+        }
+        function createsDriverRecord() {
+          return belongsToCompany(companyId) &&
+            companyIsActive(companyId) &&
+            request.auth.token.role == 'repartidor' &&
+            request.resource.data.ownerUid == request.auth.uid &&
+            request.resource.data.ownerRole == 'repartidor' &&
+            request.resource.data.userId == request.auth.uid;
+        }
+        function updatesDriverRecord() {
+          return isDriverOwner() &&
+            request.resource.data.id == resource.data.id &&
+            request.resource.data.ownerUid == resource.data.ownerUid &&
+            request.resource.data.ownerRole == resource.data.ownerRole &&
+            request.resource.data.userId == request.auth.uid;
+        }
+        function isInternalOwner() {
+          return belongsToCompany(companyId) &&
+            companyIsActive(companyId) &&
+            request.auth.token.role == 'interno' &&
+            resource.data.assignedUid == request.auth.uid &&
+            resource.data.assignedRole == 'interno';
+        }
+        function createsInternalRecord() {
+          return belongsToCompany(companyId) &&
+            companyIsActive(companyId) &&
+            request.auth.token.role == 'interno' &&
+            request.resource.data.assignedUid == request.auth.uid &&
+            request.resource.data.assignedRole == 'interno';
+        }
+        function internalDatasetPermission() {
+          return (datasetId in ['internalTaskPlans', 'internalTaskShifts']) ||
+            (datasetId == 'productionLogs' && internalHasPermission(companyId, 'produccion')) ||
+            (datasetId == 'repairTickets' && internalHasPermission(companyId, 'reparaciones'));
+        }
+        function driverMayWrite() {
+          return datasetId in ['clients', 'visitasSinCompra', 'shifts', 'expenses', 'gpsHistory', 'gpsLocations'];
+        }
+        function isServerManagedDataset() {
+          return datasetId in ['sales', 'dispatchEvents', 'productionLogs'];
+        }
+        function internalMayCreate() {
+          return (datasetId == 'internalTaskShifts') ||
+            (datasetId == 'repairTickets' && internalHasPermission(companyId, 'reparaciones'));
+        }
+        function internalMayUpdate() {
+          return (datasetId == 'internalTaskShifts') ||
+            (datasetId == 'repairTickets' && internalHasPermission(companyId, 'reparaciones'));
+        }
+        allow read: if isSuperAdmin() || isCompanyAdmin(companyId) ||
+          (isDriverDataset() && operationalMigrationComplete(companyId, datasetId) && isDriverOwner()) ||
+          (isInternalDataset() && operationalMigrationComplete(companyId, datasetId) && internalDatasetPermission() && isInternalOwner());
+        // Ventas, cargas/retornos y producción se escriben únicamente en transacciones del servidor.
+        allow create: if ((isSuperAdmin() || isCompanyAdmin(companyId)) && !isServerManagedDataset() && operationalMigrationComplete(companyId, datasetId)) ||
+          (isDriverDataset() && operationalMigrationComplete(companyId, datasetId) && driverMayWrite() && createsDriverRecord()) ||
+          (isInternalDataset() && operationalMigrationComplete(companyId, datasetId) && internalMayCreate() && createsInternalRecord());
+        allow update: if ((isSuperAdmin() || isCompanyAdmin(companyId)) && !isServerManagedDataset() && operationalMigrationComplete(companyId, datasetId)) ||
+          (isDriverDataset() && operationalMigrationComplete(companyId, datasetId) && driverMayWrite() && updatesDriverRecord()) ||
+          (isInternalDataset() && operationalMigrationComplete(companyId, datasetId) && internalMayUpdate() && isInternalOwner() &&
+           request.resource.data.id == resource.data.id &&
+           request.resource.data.assignedUid == resource.data.assignedUid &&
+           request.resource.data.assignedRole == resource.data.assignedRole && datasetId != 'internalTaskPlans');
+        allow delete: if ((isSuperAdmin() || isCompanyAdmin(companyId)) && !isServerManagedDataset() && operationalMigrationComplete(companyId, datasetId)) ||
+          (datasetId == 'internalTaskShifts' && operationalMigrationComplete(companyId, datasetId) && isInternalOwner());
+      }
+
+      match /announcements/{announcementId} {
+        allow read: if isSuperAdmin() || belongsToCompany(companyId);
+        allow create, update, delete: if isSuperAdmin();
+      }
+    }
+
+    match /platformAdmins/{uid} {
+      allow read: if isSuperAdmin() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // El índice de nombres de usuario nunca se expone al navegador.
+    match /usernameIndex/{username} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

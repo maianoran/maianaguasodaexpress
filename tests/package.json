@@ -1,0 +1,14 @@
+{
+  "name": "agua-soda-fase2-1-emulator-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test firestore.rules.test.cjs",
+    "test:functions": "node --test stock-control.emulator.test.cjs",
+    "test:all-local": "npm run test && npm run test:functions"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "firebase": "^11.0.0",
+    "firebase-admin": "^13.0.2"
+  }
+}

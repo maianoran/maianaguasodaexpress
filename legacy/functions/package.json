@@ -1,0 +1,17 @@
+{
+  "name": "agua-soda-express-functions",
+  "description": "Funciones seguras para la plataforma multiempresa Agua & Soda Express",
+  "private": true,
+  "main": "index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "lint": "node --check index.js && node --check stock-control.js",
+    "create-superadmin": "node create-superadmin.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.2",
+    "firebase-functions": "^6.3.2"
+  }
+}

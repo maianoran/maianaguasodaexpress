@@ -1,0 +1,9 @@
+{
+  "name": "agua-soda-express-no-google-billing",
+  "private": true,
+  "scripts": {
+    "worker:install": "npm --prefix worker install",
+    "worker:dev": "npm --prefix worker run dev",
+    "worker:deploy": "npm --prefix worker run deploy"
+  }
+}
