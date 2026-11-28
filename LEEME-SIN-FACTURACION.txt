@@ -1,4 +1,0 @@
-Agua & Soda Express - paquete de migración sin facturación de Google Cloud.
-
-Leer primero worker/README-DEPLOY-CLOUDFLARE.md e INFORME-MIGRACION-SIN-FACTURACION.md.
-No subir claves ni secretos a GitHub. No desplegar sobre producción sin completar pruebas de integración.
